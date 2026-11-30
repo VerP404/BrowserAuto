@@ -1,8 +1,10 @@
 # Перенос плана ДН в ИСЗЛ («нет в текущем — есть в прошлых»)
 
-Робот открывает Firefox, входит в ИСЗЛ, ищет пациента по ЕНП, выбирает строку по `ldwID`/`pID`, подставляет врача (`SS_D`, иначе `SS_DOCTOR`) и добавляет месяц плана.
+Робот открывает Firefox, входит в ИСЗЛ, ищет пациента по ЕНП, выбирает строку по `ldwID`/`pID`, подставляет врача по СНИЛС и добавляет месяц плана.
 
 Папка: `robots/iszl/carryover/`
+
+Поддержаны **GP3** (`--org gp3`) и **GP22** (`--org gp22`) — разные учётки, можно параллельно.
 
 ---
 
@@ -13,196 +15,174 @@
 | **Windows 10/11** | Проверено на Win |
 | **Python 3.10+** | Скрипт |
 | **Mozilla Firefox** | Браузер для Selenium |
-| **geckodriver.exe** | В корне репозитория `BrowserAuto/` (рядом с `run_carryover_plan.py`) |
+| **geckodriver.exe** | В корне `BrowserAuto/` (рядом с `run_carryover_plan.py`) |
 | **Tesseract OCR** | Распознавание капчи ИСЗЛ |
-| **Сеть до ИСЗЛ** | Обычно `http://10.36.29.2:8088` (VPN/локальная сеть МО) |
-| **Файл Excel** | Выгрузка робота из портала → `data/iszl_carryover_robot_*.xlsx` |
+| **Сеть до ИСЗЛ** | Обычно `http://10.36.29.2:8088` |
+| **Excel ready** | `data/iszl_carryover_gp3_*_ready.xlsx` / `gp22_*_ready.xlsx` |
 
-Скачать geckodriver: https://github.com/mozilla/geckodriver/releases (версия под вашу Firefox).  
-Tesseract: `winget install UB-Mannheim.TesseractOCR` (или установщик с github.com/UB-Mannheim/tesseract).
+Скачать geckodriver: https://github.com/mozilla/geckodriver/releases  
+Tesseract: `winget install UB-Mannheim.TesseractOCR`
 
 ---
 
 ## Быстрая установка на новый ПК
 
-1. Скопируйте папку **BrowserAuto** целиком (или клонируйте репозиторий).
-2. Убедитесь, что в корне есть `geckodriver.exe`.
-3. Откройте PowerShell в корне `BrowserAuto`:
+1. Клонируйте/обновите репозиторий: `git pull` в `BrowserAuto`.
+2. Скопируйте в корень `geckodriver.exe` (в git не лежит).
+3. PowerShell:
 
 ```powershell
 cd D:\Projects\BrowserAuto
 python -m venv .venv
-.\.venv\Scripts\pip install -r "ИСЗЛ\Нет в текущем есть в прошлых\requirements.txt"
+.\.venv\Scripts\pip install -r robots\iszl\carryover\requirements.txt
 ```
 
-4. Учётные данные — скопируйте пример и заполните:
+4. **Секреты только локально** (в `.gitignore`, в репозиторий не пушить):
 
 ```powershell
-copy "ИСЗЛ\Нет в текущем есть в прошлых\credentials.env.example" "ИСЗЛ\Нет в текущем есть в прошлых\credentials.env"
-notepad "ИСЗЛ\Нет в текущем есть в прошлых\credentials.env"
+# GP3
+copy robots\iszl\carryover\credentials.env.example robots\iszl\carryover\credentials.env
+notepad robots\iszl\carryover\credentials.env
 ```
 
-Файл `credentials.env` **не коммитьте** (в `.gitignore`). На другом ПК просто положите свой логин/пароль туда.
+Для **GP22** создайте/скопируйте  
+`D:\Projects\MosaicMedProject\scripts\дн исзл\gp22\.env`  
+с `ISZL_LOGIN` / `ISZL_PASSWORD` / `ISZL_BASE_URL` (логин вида `521@…`).
 
-Можно также использовать корневой `.env` (как `env_example.txt`) — локальный `credentials.env` **перекрывает** его.
+Можно также корневой `BrowserAuto/.env` для GP3 — **не коммитить**.
 
-5. Положите Excel в:
+5. **Excel с ЕНП в git не кладём** (`*.xlsx`, `data/**`). Скопируйте вручную в  
+`robots\iszl\carryover\data\`:
+- `iszl_carryover_gp3_YYYYMMDD_ready.xlsx`
+- `iszl_carryover_gp22_YYYYMMDD_ready.xlsx`
 
-`ИСЗЛ\Нет в текущем есть в прошлых\data\iszl_carryover_robot_YYYY-MM-DD.xlsx`
-
-Имя по умолчанию в скрипте: `data/iszl_carryover_robot_2026-09-23.xlsx`  
-(при другом имени укажите `--file "полный\путь\к\файлу.xlsx"`).
-
-6. Проверка входа:
-
-```powershell
-.\.venv\Scripts\python scripts\iszl_login.py
-```
+Или соберите: `build_gp3_replacements.py --apply` / `build_gp22_replacements.py --apply`.
 
 ---
 
-## Запуск (один робот)
+## Запуск GP3 / GP22
 
-Из корня `BrowserAuto` (рекомендуется — путь без проблем с кириллицей):
+**Один логин = один Firefox.** Несколько процессов на один логин ломают поиск врача.  
+GP3 и GP22 вместе — нормально (разные учётки).
 
 ```powershell
 cd D:\Projects\BrowserAuto
-.\.venv\Scripts\python run_carryover_plan.py --offset 0 --limit 10
+
+# GP3
+.\.venv\Scripts\python run_carryover_plan.py `
+  --org gp3 `
+  --file robots\iszl\carryover\data\iszl_carryover_gp3_20261130_ready.xlsx `
+  --month 12 --snils-only --worker gp3_m12
+
+# GP22
+.\.venv\Scripts\python run_carryover_plan.py `
+  --org gp22 `
+  --file robots\iszl\carryover\data\iszl_carryover_gp22_20261130_ready.xlsx `
+  --month 12 --snils-only --worker gp22_m12
 ```
 
-Или из папки скрипта:
-
-```powershell
-cd "D:\Projects\BrowserAuto\ИСЗЛ\Нет в текущем есть в прошлых"
-..\..\..\.venv\Scripts\python add_carryover_plan.py --offset 0 --limit 10
-```
+Продолжить с середины: `--offset N`.
 
 ### Полезные ключи
 
 | Ключ | Описание |
 |------|----------|
+| `--org gp3\|gp22` | Учётка ИСЗЛ (по умолчанию `gp3`) |
+| `--snils-only` | Врач только по СНИЛС из файла (после справочника) |
 | `--file PATH` | Excel со списком |
 | `--offset N` | Пропустить первые N строк |
-| `--limit N` | Обработать только N строк (`0` = все) |
-| `--month M` | Месяц плана (1–12). По умолчанию — следующий календарный |
-| `--worker NAME` | Метка воркера (уникальные капча/CSV при параллели) |
-| `--window-x` / `--window-y` | Позиция окна Firefox |
-| `--captcha-attempts N` | Попыток капчи на строку (по умолчанию 5) |
-| `--keep-open N` | Секунд держать браузер после окончания |
+| `--limit N` | Только N строк (`0` = все) |
+| `--month M` | Месяц плана (1–12) |
+| `--worker NAME` | Метка воркера (капча/CSV) |
+| `--captcha-attempts N` | Попыток капчи (по умолчанию 5) |
+| `--keep-open N` | Секунд держать браузер после конца |
 
-Результаты: `data/carryover_result_<worker>_o<offset>_<дата>.csv`  
-Логи параллели (если запускали через скрипт): `data/logs/`
+Результаты: `robots/iszl/carryover/data/carryover_result_<worker>_o<offset>_<дата>.csv`
 
 ---
 
-## Параллельный запуск (5–6 роботов)
+## Справочник врачей (замены)
 
-Каждый процесс — свой Firefox, свой offset, своя метка `--worker`.  
-Капчи и CSV не пересекаются.
+| Скрипт | Что делает |
+|--------|------------|
+| `verify_doctors.py --org gp3\|gp22` | Проверка СНИЛС в FindDoct |
+| `build_gp3_replacements.py --apply` | ОНКО→онколог, БСК/СД→Голландцев → `*_ready.xlsx` |
+| `build_gp22_replacements.py --apply` | ОНКО→Пастернак, БСК/СД→Рыжкова → `*_ready.xlsx` |
+| `apply_doctor_catalog.py` | Прогон Excel через catalog |
 
-Пример 6 × 10 строк (offsets 0, 10, 20, 30, 40, 50):
+СНИЛС в поиске — **только цифры** (без `XXX-XXX-XXX XX`).
+
+---
+
+## Параллельный запуск
+
+Только с **разными** логинами (GP3 + GP22).  
+Несколько воркеров на один логин — не использовать.
+
+Пример двух МО:
 
 ```powershell
-cd D:\Projects\BrowserAuto
-.\ИСЗЛ\Нет в текущем есть в прошлых\run_parallel.ps1 -Workers 6 -Limit 10
+Start-Process .\.venv\Scripts\python.exe -ArgumentList @(
+  'run_carryover_plan.py','--org','gp3','--file','robots\iszl\carryover\data\iszl_carryover_gp3_20261130_ready.xlsx',
+  '--month','12','--snils-only','--worker','gp3_m12'
+) -WorkingDirectory D:\Projects\BrowserAuto
+
+Start-Process .\.venv\Scripts\python.exe -ArgumentList @(
+  'run_carryover_plan.py','--org','gp22','--file','robots\iszl\carryover\data\iszl_carryover_gp22_20261130_ready.xlsx',
+  '--month','12','--snils-only','--worker','gp22_m12'
+) -WorkingDirectory D:\Projects\BrowserAuto
 ```
-
-Или вручную (6 окон):
-
-```powershell
-$py = ".\.venv\Scripts\python.exe"
-$launch = ".\run_carryover_plan.py"
-for ($w = 0; $w -lt 6; $w++) {
-  $offset = $w * 10
-  Start-Process $py -ArgumentList @(
-    $launch, "--worker", "w$w", "--offset", "$offset", "--limit", "10",
-    "--window-x", "$(20+$w*160)", "--window-y", "40"
-  ) -WorkingDirectory (Get-Location)
-}
-```
-
-Для полного файла (~40k строк) разбейте диапазоны, например по 7000:
-
-```text
-w0: --offset 0     --limit 7000
-w1: --offset 7000  --limit 7000
-...
-```
-
-Ориентир по времени (замер на 60 строках, 6 воркеров): **~13 с/строка**, wall ~3 мин на 60 строк → на ~40k при 6 роботах порядка **сутки–полтора** (если ИСЗЛ не тормозит сильнее).
 
 ---
 
 ## Ожидания и подвисания
 
-Робот **не ждёт бесконечно**:
-
 | Шаг | Потолок | Поведение |
 |-----|---------|-----------|
-| blockUI (поиск/сохранение) | ~3–12 с | После timeout идёт дальше |
-| Поиск врача | ~2.5 с на вариант СНИЛС | Если нет — error, следующая строка |
+| blockUI | ~3–12 с | После timeout идёт дальше |
+| Поиск врача | ~4.5 с | Нет `ibtAdd` → error, следующая строка |
 | Капча | до `--captcha-attempts` | Потом error по строке |
-| Элементы формы | WebDriverWait 2.5–15 с | Exception → error |
 
-При параллели ИСЗЛ может чаще «сыпать» капчу — это нормально; строки с error можно перегнать отдельно по CSV.
+Строки со статусом `error` можно перегнать отдельно (фильтр CSV → новый Excel + `--file`).
 
----
-
-## Excel: какие колонки нужны
-
-| Колонка | Назначение |
-|---------|------------|
-| ЕНП | Поиск пациента |
-| МКБ | Диагноз (в лог) |
-| ldwID | Выбор строки в `gvLstDW` |
-| pID | Уточнение пациента |
-| pdwID | Справочно |
-| СНИЛС врача / СНИЛС врача (цифры) | Из **SS_D** (врач на ДН); если пусто — SS_DOCTOR |
-| Год плана | Обычно текущий год плана |
-
-Выгрузка из MosaicPortal (вкладка чистки ИСЗЛ → файл для робота) уже после правки бэка отдаёт `SS_D`.
+Типичный темп: **~7 с/строка** на один Firefox.
 
 ---
 
-## Типичные статусы в CSV
+## Формат Excel
 
-| status | Значение |
-|--------|----------|
-| `ok` | План добавлен |
-| `skip` | Уже был в плане |
-| `fail` | Ответ ИСЗЛ без «успешно» |
-| `error` | Исключение (нет врача, капча, нет строки и т.п.) |
+Лист `carryover`, колонки минимум:
+
+`ЕНП`, `МКБ`, `ldwID`, `pID`, `СНИЛС врача (цифры)`, `Год плана`
+
+Опционально: `pdwID`, `Группа 168н`, `Причина`, `ФИО врача ДН`.
 
 ---
 
-## Структура папки
+## Структура
 
-```text
+```
 BrowserAuto/
-  geckodriver.exe          ← обязательно
-  .venv/                   ← venv
-  run_carryover_plan.py    ← лаунчер без кириллицы в argv
-  browser_auto/            ← общий код (логин, Firefox, OCR)
-  Папка: `robots/iszl/carryover/`
-    README.md              ← эта инструкция
-    requirements.txt
-    credentials.env.example
-    credentials.env        ← ваш логин/пароль (создать сами)
+  run_carryover_plan.py          ← launcher (ASCII-путь)
+  geckodriver.exe                ← локально, не в git
+  robots/iszl/carryover/
     add_carryover_plan.py
-    run_parallel.ps1
-    data/
-      iszl_carryover_robot_*.xlsx
-      carryover_result_*.csv
-    captcha/               ← скрины капчи по воркерам
+    verify_doctors.py
+    build_gp3_replacements.py
+    build_gp22_replacements.py
+    apply_doctor_catalog.py
+    credentials.env.example
+    credentials.env              ← секреты, не в git
+    data/                        ← Excel/CSV локально, не в git
+    requirements.txt
+    README.md
 ```
 
 ---
 
-## Частые проблемы
+## Частые ошибки
 
-1. **`Задайте ISZL_LOGIN и ISZL_PASSWORD`** — нет `credentials.env` или пустые поля.  
-2. **`geckodriver не найден`** — положите `geckodriver.exe` в корень `BrowserAuto`.  
-3. **Tesseract / OCR** — установите Tesseract; при другом пути укажите `TESSERACT_CMD` в `credentials.env`.  
-4. **Кириллица в пути при Start-Process** — всегда запускайте через `run_carryover_plan.py` из корня.  
-5. **Врач не найден** — СНИЛС из `SS_D` отсутствует в справочнике FindDoct МО (уволен и т.п.).  
-6. **Нет доступа к 10.36.29.2** — нужен VPN/сеть поликлиники.
+1. **`Задайте ISZL_LOGIN…`** — нет `credentials.env` / `gp22/.env`.
+2. **Врач не найден** — СНИЛС не в FindDoct для профиля ДН (на онко-карте нет терапевта — это норма) или битая сессия (два Firefox на один логин).
+3. **Капча** — OCR; строки с error перегнать позже.
+4. **Нет `tbWEditFindDoct`** — форма edit не открылась; чаще после сбоя капчи/сессии.

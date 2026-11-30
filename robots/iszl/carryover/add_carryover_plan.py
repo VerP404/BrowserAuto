@@ -33,6 +33,7 @@ from selenium.common.exceptions import (
 )
 from selenium.webdriver import ActionChains
 from selenium.webdriver.common.by import By
+from selenium.webdriver.common.keys import Keys
 from selenium.webdriver.remote.webdriver import WebDriver
 from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.ui import WebDriverWait
@@ -76,6 +77,7 @@ class CarryoverRow:
     pid: str
     pdw_id: str
     doctor_snils: str
+    doctor_fio: str
     plan_year: int
     source_years: str
     reason: str
@@ -123,13 +125,9 @@ def _snils_digits(value: str) -> str:
 
 
 def _snils_variants(value: str) -> list[str]:
+    """Только цифры СНИЛС — без XXX-XXX-XXX XX (ломает поиск врача в ИСЗЛ)."""
     d = _snils_digits(value)
-    if not d:
-        return []
-    out = [d]
-    if len(d) == 11:
-        out.append(f"{d[:3]}-{d[3:6]}-{d[6:9]} {d[9:]}")
-    return out
+    return [d] if d else []
 
 
 def load_carryover_rows(path: Path) -> list[CarryoverRow]:
@@ -151,6 +149,11 @@ def load_carryover_rows(path: Path) -> list[CarryoverRow]:
     i_pid = col("pID", "pid")
     i_pdw = col("pdwID", "pdw_id")
     i_snils = col("СНИЛС врача (цифры)", "СНИЛС врача", "doctor_snils")
+    i_fio = col("ФИО врача ДН", "FAM_D", "doctor_fio", "fio_doctor_dn")
+    i_fam = col("FAM_D")
+    i_im = col("IM_D")
+    i_ot = col("OT_D")
+    i_fio_fallback = col("FIO")
     i_year = col("Год плана", "target_year", "plan_year")
     i_src = col("Годы источника", "source_years")
     i_reason = col("Причина", "reason")
@@ -171,6 +174,16 @@ def load_carryover_rows(path: Path) -> list[CarryoverRow]:
             plan_year = int(float(year_raw)) if year_raw else datetime.now().year
         except ValueError:
             plan_year = datetime.now().year
+        fio_dn = _cell_str(raw[i_fio]) if i_fio is not None else ""
+        if not fio_dn and i_fam is not None:
+            parts = [
+                _cell_str(raw[i_fam]),
+                _cell_str(raw[i_im]) if i_im is not None else "",
+                _cell_str(raw[i_ot]) if i_ot is not None else "",
+            ]
+            fio_dn = " ".join(p for p in parts if p)
+        if not fio_dn and i_fio_fallback is not None:
+            fio_dn = _cell_str(raw[i_fio_fallback])
         out.append(
             CarryoverRow(
                 enp=enp,
@@ -179,6 +192,7 @@ def load_carryover_rows(path: Path) -> list[CarryoverRow]:
                 pid=_cell_str(raw[i_pid]) if i_pid is not None else "",
                 pdw_id=_cell_str(raw[i_pdw]) if i_pdw is not None else "",
                 doctor_snils=_snils_digits(snils_raw),
+                doctor_fio=fio_dn,
                 plan_year=plan_year,
                 source_years=_cell_str(raw[i_src]) if i_src is not None else "",
                 reason=_cell_str(raw[i_reason]) if i_reason is not None else "",
@@ -300,13 +314,14 @@ def search_by_enp(driver: WebDriver, enp: str, *, captcha_attempts: int = 5) -> 
             continue
         input_xpath(driver, '//*[@id="tbValueStr"]', code)
         clicked = False
-        for btn_id in ("lbtExec", "lbtnExec"):
+        # UI ИСЗЛ: раньше lbtExec/lbtnExec; сейчас «Найти» = lbtExecISZL (есть также lbtFExec / lbtExecAll)
+        for btn_id in ("lbtExecISZL", "lbtExec", "lbtnExec", "lbtFExec", "lbtExecAll"):
             if driver.find_elements(By.ID, btn_id):
                 click_id(driver, btn_id)
                 clicked = True
                 break
         if not clicked:
-            raise RuntimeError("Нет кнопки lbtExec/lbtnExec")
+            raise RuntimeError("Нет кнопки поиска (lbtExecISZL/lbtExec/…)")
 
         wait_blockui_gone(driver, timeout=6)
         if _captcha_failed(driver):
@@ -369,22 +384,67 @@ def select_row_by_ids(driver: WebDriver, *, ldw_id: str, pid: str) -> str:
     except Exception:
         driver.execute_script("arguments[0].click();", row)
     wait_blockui_gone(driver, timeout=5)
-    _wait(driver, 4).until(EC.presence_of_element_located((By.ID, "tbWEditFindDoct")))
+    _wait(driver, 4).until(EC.element_to_be_clickable((By.ID, "tbWEditFindDoct")))
+    # форма edit догружается AJAX — иначе FindDoct часто пустой
+    sleep(0.6)
+    wait_blockui_gone(driver, timeout=3)
     logger.info("Строка ldwID={} pID={} | СНИЛС из таблицы={}", ldw_id, pid, table_snils or "—")
     return table_snils
 
 
-def try_set_doctor(driver: WebDriver, snils: str, *, wait_add: float = 2.5) -> bool:
-    """True если врач найден и выбран."""
+def try_set_doctor(driver: WebDriver, snils: str, *, wait_add: float = 4.5) -> bool:
+    """True если врач найден и выбран. СНИЛС — только цифры.
+
+    send_keys + ImageButton (не голый f.value). Не вызывать ensure_main_frame.
+    FindDoct фильтрует по профилю ДН-карты (терапевт на ОНКО не появится — это норма).
+    """
     if not snils:
         return False
-    field = driver.find_element(By.ID, "tbWEditFindDoct")
-    field.clear()
-    field.send_keys(snils)
-    click_id(driver, "ibtnWEditFindDoct")
-    sleep(0.15)
-    wait_blockui_gone(driver, timeout=3)
-    # AJAX без blockUI — коротко ждём кнопку «добавить»
+    snils = _snils_digits(snils)
+    if not snils:
+        return False
+    try:
+        field = _wait(driver, 4).until(
+            EC.element_to_be_clickable((By.ID, "tbWEditFindDoct"))
+        )
+    except TimeoutException:
+        return False
+    # Ctrl+A + ввод — без field.clear() (у ASP.NET clear иногда срывает postback)
+    try:
+        field.click()
+        field.send_keys(Keys.CONTROL, "a")
+        field.send_keys(snils)
+    except StaleElementReferenceException:
+        field = driver.find_element(By.ID, "tbWEditFindDoct")
+        driver.execute_script(
+            "arguments[0].value=arguments[1]; arguments[0].dispatchEvent(new Event('change',{bubbles:true}));",
+            field,
+            snils,
+        )
+    typed = ""
+    try:
+        typed = driver.find_element(By.ID, "tbWEditFindDoct").get_attribute("value") or ""
+    except Exception:
+        pass
+    if _snils_digits(typed) != snils:
+        # fallback: JS value + __doPostBack
+        driver.execute_script(
+            """
+            var f=document.getElementById('tbWEditFindDoct');
+            var b=document.getElementById('ibtnWEditFindDoct');
+            if(!f||!b) return false;
+            f.value=arguments[0];
+            if(typeof __doPostBack==='function'){ __doPostBack(b.name||'ibtnWEditFindDoct',''); return true; }
+            b.click(); return true;
+            """,
+            snils,
+        )
+    else:
+        if not driver.find_elements(By.ID, "ibtnWEditFindDoct"):
+            return False
+        click_id(driver, "ibtnWEditFindDoct")
+    sleep(0.3)
+    wait_blockui_gone(driver, timeout=5)
     end = time() + wait_add
     add_btn = None
     while time() < end:
@@ -398,6 +458,13 @@ def try_set_doctor(driver: WebDriver, snils: str, *, wait_add: float = 2.5) -> b
                 pass
         sleep(0.12)
     if add_btn is None:
+        panel = driver.find_elements(By.ID, "pnGVWEditDoct")
+        logger.warning(
+            "FindDoct пусто для {} | field={!r} | panel={!r}",
+            snils,
+            typed,
+            (panel[0].text[:120] if panel else None),
+        )
         return False
     try:
         add_btn.click()
@@ -407,21 +474,59 @@ def try_set_doctor(driver: WebDriver, snils: str, *, wait_add: float = 2.5) -> b
     return True
 
 
-def set_doctor(driver: WebDriver, file_snils: str, table_snils: str) -> str:
-    """СНИЛС: файл (SS_D) → таблица. Возвращает использованный."""
-    candidates: list[str] = []
-    for s in (file_snils, table_snils):
-        for v in _snils_variants(s):
-            if v not in candidates:
-                candidates.append(v)
-    if not candidates:
-        raise RuntimeError("Нет СНИЛС ни в файле (SS_D), ни в таблице")
+def set_doctor(
+    driver: WebDriver,
+    file_snils: str,
+    table_snils: str,
+    doctor_fio: str = "",
+    *,
+    snils_only: bool = False,
+) -> str:
+    """Врач ДН.
 
-    for snils in candidates:
-        logger.info("Пробуем врача СНИЛС {!r}", snils)
-        if try_set_doctor(driver, snils, wait_add=2.5):
-            logger.success("Врач {!r} выбран", snils)
-            return _snils_digits(snils) or snils
+    snils_only=True — только СНИЛС из файла (после справочника), без ФИО/вариантов.
+    Иначе: ФИО → СНИЛС файл/таблица.
+    """
+    from selenium.webdriver.support.ui import Select
+
+    candidates: list[str] = []
+    if snils_only:
+        # строго 11 цифр, без ФИО и без формата с дефисами
+        d = _snils_digits(file_snils)
+        if d:
+            candidates.append(d)
+    else:
+        fio = (doctor_fio or "").strip()
+        if fio:
+            candidates.append(fio)
+            fam = fio.split()[0] if fio.split() else ""
+            if fam and fam not in candidates:
+                candidates.append(fam)
+        for s in (file_snils, table_snils):
+            for v in _snils_variants(s):
+                if v and v not in candidates:
+                    candidates.append(v)
+    if not candidates:
+        raise RuntimeError("Нет ФИО/СНИЛС врача ДН ни в файле, ни в таблице")
+
+    # 0 = Врач (Ф.И.О.), 1 = Специальность
+    modes = ("0",) if snils_only else ("0", "1")
+    for mode in modes:
+        mode_els = driver.find_elements(By.ID, "cmbFindDoctSpec")
+        if mode_els:
+            try:
+                cur = mode_els[0].get_attribute("value")
+                if cur != mode:
+                    Select(mode_els[0]).select_by_value(mode)
+                    sleep(0.3)
+                    wait_blockui_gone(driver, timeout=3)
+            except Exception:
+                pass
+        for cand in candidates:
+            logger.info("Пробуем врача {!r} (cmbFindDoctSpec={})", cand, mode)
+            if try_set_doctor(driver, cand, wait_add=3.5):
+                logger.success("Врач {!r} выбран (mode={})", cand, mode)
+                return _snils_digits(cand) or cand
     raise RuntimeError(f"Врач не найден. Пробовали: {candidates}")
 
 
@@ -466,6 +571,7 @@ def process_row(
     index: int,
     plan_month: int,
     captcha_attempts: int,
+    snils_only: bool = False,
 ) -> RowResult:
     t0 = time()
     logger.info("=== [{}] {} {} ldw={} ===", index, row.enp, row.dx, row.ldw_id)
@@ -473,7 +579,13 @@ def process_row(
     try:
         search_by_enp(driver, row.enp, captcha_attempts=captcha_attempts)
         table_snils = select_row_by_ids(driver, ldw_id=row.ldw_id, pid=row.pid)
-        snils_used = set_doctor(driver, row.doctor_snils, table_snils)
+        snils_used = set_doctor(
+            driver,
+            row.doctor_snils,
+            table_snils,
+            doctor_fio=row.doctor_fio,
+            snils_only=snils_only,
+        )
         fill_plan_month_year(driver, month=plan_month, year=row.plan_year)
         message = save_plan(driver)
         low = message.lower()
@@ -558,7 +670,44 @@ def parse_args() -> argparse.Namespace:
     )
     p.add_argument("--window-x", type=int, default=-1)
     p.add_argument("--window-y", type=int, default=-1)
+    p.add_argument(
+        "--snils-only",
+        action="store_true",
+        help="Врач только по СНИЛС из файла (после doctor_catalog), без ФИО",
+    )
+    p.add_argument(
+        "--org",
+        choices=("gp3", "gp22"),
+        default="gp3",
+        help="Учётка ИСЗЛ: gp3=credentials.env/.env, gp22=scripts/дн исзл/gp22/.env",
+    )
     return p.parse_args()
+
+
+def _load_org_credentials(org: str) -> tuple[str, str, str]:
+    """Вернуть (login, password, base_url). GP22 — строго свой .env с override."""
+    from dotenv import load_dotenv
+
+    from browser_auto.config import _apply_env
+
+    if org == "gp22":
+        env_path = (
+            Path(r"D:/Projects/MosaicMedProject/scripts") / "дн исзл" / "gp22" / ".env"
+        )
+        if not env_path.is_file():
+            raise FileNotFoundError(f"Нет GP22 .env: {env_path}")
+        load_dotenv(env_path, override=True)
+        _apply_env()
+    else:
+        load_credentials(WORK_DIR / "credentials.env")
+        _apply_env()
+
+    login = os.environ.get("ISZL_LOGIN", "")
+    password = os.environ.get("ISZL_PASSWORD", "")
+    base_url = os.environ.get("ISZL_BASE_URL", "")
+    if not login or not password:
+        raise RuntimeError(f"Пустой ISZL_LOGIN/PASSWORD для {org}")
+    return login, password, base_url
 
 
 def main() -> int:
@@ -586,8 +735,9 @@ def main() -> int:
     result_path = RESULTS_DIR / f"carryover_result_{_WORKER_TAG}_o{args.offset}_{stamp}.csv"
 
     logger.info(
-        "Воркер={} | строк={} | месяц={} | offset={}",
+        "Воркер={} | org={} | строк={} | месяц={} | offset={}",
         _WORKER_TAG,
+        args.org,
         len(rows),
         plan_month,
         args.offset,
@@ -602,10 +752,22 @@ def main() -> int:
         win_kwargs["maximize"] = True
         win_kwargs.pop("window_size", None)
 
+    try:
+        ISZL_LOGIN, ISZL_PASSWORD, ISZL_BASE_URL = _load_org_credentials(args.org)
+    except Exception as exc:
+        logger.error("{}", exc)
+        return 1
+    logger.info("ИСЗЛ org={} логин={}", args.org, ISZL_LOGIN)
+
     with GeckoBrowser(implicit_wait=0, **win_kwargs) as session:
         driver = session.driver
         driver.implicitly_wait(0)
-        login_iszl(driver)
+        login_iszl(
+            driver,
+            login=ISZL_LOGIN,
+            password=ISZL_PASSWORD,
+            base_url=ISZL_BASE_URL or None,
+        )
         sleep(0.8)
         try:
             _wait(driver, 15).until(EC.presence_of_element_located((By.ID, "mnuMO")))
@@ -624,8 +786,14 @@ def main() -> int:
                 index=i,
                 plan_month=plan_month,
                 captcha_attempts=args.captcha_attempts,
+                snils_only=bool(args.snils_only),
             )
             results.append(res)
+            # прогресс на диск сразу — иначе при abort CSV пустой
+            try:
+                write_results(result_path, results)
+            except Exception as write_exc:
+                logger.warning("Не записали прогресс CSV: {}", write_exc)
             try:
                 reset_to_search(driver)
             except Exception as reopen_exc:

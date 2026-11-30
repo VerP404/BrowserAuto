@@ -2,8 +2,15 @@
 
 # secrets & env
 .env
+.env_*
+.env_gp22
 credentials.env
 **/credentials.env
+
+# network captures (may contain session/tokens)
+*.pcapng
+*.pcap
+*.har
 
 # python / IDE
 .venv/
