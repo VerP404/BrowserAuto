@@ -5,6 +5,7 @@
 #   .\robots\oms\cel_3\run_parallel.ps1 -Workers 5
 #   .\robots\oms\cel_3\run_parallel.ps1 -Workers 5 -Talons "D:\path\talony.xlsx" -Services "D:\path\uslugi.xlsx"
 #   .\robots\oms\cel_3\run_parallel.ps1 -Workers 5 -Category BSK
+#   .\robots\oms\cel_3\run_parallel.ps1 -Workers 4 -Org gp22   # credentials.gp22.env
 
 param(
     [int]$Workers = 5,
@@ -14,9 +15,15 @@ param(
     [string]$Services = "",
     [string]$Building = "",
     [string]$Doctor = "",
+    # MO / OMS account: gp3 | gp22  -> credentials.{org}.env
+    [ValidateSet("gp3", "gp22")]
+    [string]$Org = "gp3",
     # Empty = all categories. ASCII alias: BSK / ONKO / SD
     [string]$Category = "",
-    [int]$StaggerMs = 4000
+    [int]$StaggerMs = 4000,
+    # OMS session dies ~2-3h; worker closes Firefox and logs in again
+    [int]$ReloginEveryMin = 120,
+    [switch]$NoSkipDone
 )
 
 $ErrorActionPreference = "Stop"
@@ -73,9 +80,15 @@ if ($remaining -le 0) {
 }
 
 $chunk = [int][Math]::Ceiling($remaining / [double]$Workers)
-Write-Host "total=$total startOffset=$StartOffset remaining=$remaining workers=$Workers chunk=$chunk category='$CategoryNorm'"
+Write-Host "total=$total startOffset=$StartOffset remaining=$remaining workers=$Workers chunk=$chunk org=$Org category='$CategoryNorm'"
 Write-Host "talons=$TalonsXlsx"
 Write-Host "services=$ServicesXlsx"
+$credOrg = Join-Path $PSScriptRoot ("credentials." + $Org + ".env")
+if (-not (Test-Path -LiteralPath $credOrg)) {
+    Write-Host "WARN: missing $credOrg — robot will try credentials.env / BrowserAuto/.env"
+} else {
+    Write-Host "credentials=$credOrg"
+}
 
 $procs = @()
 for ($w = 0; $w -lt $Workers; $w++) {
@@ -107,11 +120,18 @@ for ($w = 0; $w -lt $Workers; $w++) {
         "--window-x", "$x",
         "--window-y", "$y"
     ))
+    $argList.AddRange([string[]]@("--org", $Org))
     if ($CategoryNorm) { $argList.AddRange([string[]]@("--category", $CategoryNorm)) }
     if ($Building) { $argList.AddRange([string[]]@("--building", $Building)) }
     if ($Doctor) { $argList.AddRange([string[]]@("--doctor", $Doctor)) }
+    $argList.AddRange([string[]]@("--relogin-every-min", "$ReloginEveryMin"))
+    if ($NoSkipDone) {
+        $argList.Add("--no-skip-done")
+    } else {
+        $argList.Add("--skip-done")
+    }
 
-    Write-Host "Start $worker offset=$offset limit=$limit window=($x,$y)"
+    Write-Host "Start $worker org=$Org offset=$offset limit=$limit window=($x,$y) relogin=${ReloginEveryMin}m skipDone=$(-not $NoSkipDone)"
 
     $p = Start-Process -FilePath $Py `
         -ArgumentList $argList.ToArray() `

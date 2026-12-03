@@ -7,15 +7,21 @@
   • несколько услуг на талон (цикл + #add-service)
 
 Пример:
-  python run_3.py --zip data/talon_bundle_….zip --category БСК --limit 3 \\
-      --building \"ГП №3\" --doctor 30097144
+  python run_3.py --zip data/talon_bundle_….zip --category БСК --limit 3 --doctor 30097144
   python run_3.py --talons data/talons_3.xlsx --services data/services_3.xlsx --limit 1
+  python run_3.py --org gp22 --talons ... --services ...
+
+Важно: #subdivision (обособленное подразделение) НЕ заполняем — после врача+цели+диагноза
+ОМС само подставляет отделение и первую услугу шаблона.
+
+МО (учётка ОМС): --org gp3|gp22 → credentials.gp3.env / credentials.gp22.env
 """
 
 from __future__ import annotations
 
 import argparse
 import csv
+import os
 import sys
 import zipfile
 from dataclasses import asdict, dataclass, field
@@ -45,9 +51,8 @@ from browser_auto.driver import GeckoBrowser
 import add_307 as base  # noqa: E402 — переиспользуем хелперы ambulatory
 import add_medical_exam as dv  # noqa: E402
 
-load_credentials(WORK_DIR / "credentials.env")
-
 RESULTS_DIR = WORK_DIR / "data"
+ORG_CHOICES = ("gp3", "gp22")
 DEFAULT_ZIP = WORK_DIR / "data" / "talon_bundle_iszl_2026-09-29_033845.zip"
 
 DEFAULTS_3 = {
@@ -323,9 +328,20 @@ def load_talons_bundle(
 
 
 def _click_xpath(driver: WebDriver, xpath: str) -> None:
-    """Как click_xpath в талоны2_0."""
+    """Клик с fallback: Escape (закрыть оверлей react-select) → click → JS click."""
     el = driver.find_element(By.XPATH, xpath)
-    el.click()
+    try:
+        driver.find_element(By.TAG_NAME, "body").send_keys(Keys.ESCAPE)
+        sleep(0.15)
+    except Exception:
+        pass
+    try:
+        el.click()
+    except Exception:
+        driver.execute_script(
+            "arguments[0].scrollIntoView({block:'center'}); arguments[0].click();",
+            el,
+        )
 
 
 def _input_enter_xpath(driver: WebDriver, xpath: str, text: str) -> None:
@@ -341,6 +357,44 @@ def _input_enter_id(driver: WebDriver, element_id: str, text: str) -> None:
         return
     el = driver.find_element(By.ID, element_id)
     el.send_keys(str(text), Keys.ENTER)
+
+
+def wait_service_combobox(
+    driver: WebDriver,
+    *,
+    timeout: float = 25,
+    allow_add: bool = False,
+) -> None:
+    """Ждём combobox-service-0.
+
+    Первая услуга после врача+цели+диагноза появляется сама — allow_add=False.
+    Для доп. строк (после #add-service) — allow_add=True.
+    """
+    if driver.find_elements(By.ID, "services-tab"):
+        try:
+            dv.click_id(driver, "services-tab")
+            dv.wait_busy_gone(driver, timeout=10)
+            sleep(0.3)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("services-tab: {}", exc)
+
+    deadline = time() + timeout
+    while time() < deadline:
+        if driver.find_elements(By.ID, "combobox-service-0"):
+            return
+        if allow_add:
+            add = [e for e in driver.find_elements(By.ID, "add-service") if e.is_displayed()]
+            if add:
+                try:
+                    add[0].click()
+                except Exception:
+                    driver.execute_script("arguments[0].click();", add[0])
+                sleep(0.6)
+                dv.wait_busy_gone(driver, timeout=10)
+                if driver.find_elements(By.ID, "combobox-service-0"):
+                    return
+        sleep(0.35)
+    raise RuntimeError("Нет combobox-service-0 после врача/цели/диагноза")
 
 
 def service_notebook(
@@ -360,6 +414,7 @@ def service_notebook(
     if index > 0:
         _click_xpath(driver, '//*[@id="add-service"]')
         sleep(0.5)
+        wait_service_combobox(driver, timeout=12, allow_add=True)
 
     _input_enter_xpath(driver, '//*[@id="combobox-service-0"]', service_code)
 
@@ -391,6 +446,9 @@ def fill_services(driver: WebDriver, row: Talon3) -> int:
     if not row.services:
         raise RuntimeError(f"Нет услуг для талона {row.talon_id}")
 
+    # первая строка услуг — авто из шаблона; #add-service не жмём
+    wait_service_combobox(driver, timeout=25, allow_add=False)
+
     filled = 0
     for idx, svc in enumerate(row.services):
         code = (svc.code or "").strip()
@@ -418,12 +476,21 @@ def process_row(driver: WebDriver, row: Talon3, *, index: int, dry_run: bool) ->
     )
     r307 = row.as_307()
     try:
-        if not (row.building or "").strip():
-            raise RuntimeError("Пустой Корпус — укажите --building")
         if not (row.doctor or "").strip():
             raise RuntimeError("Пустой врач — укажите --doctor")
 
-        # Порядок как в талоны2_0 / oms_307: поиск → соцстатус → направ → main → услуги → save
+        # Обособленное подразделение (#subdivision) НЕ заполняем:
+        # после врача + цели + диагноза ОМС само подставляет отделение из кадров
+        # и первую услугу шаблона. Если ткнуть корпус вручную — врач/услуги ломаются.
+        if (row.building or "").strip():
+            logger.info(
+                "[{}] корпус={!r} в Excel игнорируем — subdivision оставляем пустым",
+                index,
+                row.building,
+            )
+        r307.building = ""
+
+        # Порядок: поиск → соцстатус → направ → main (врач/цель/диагноз) → ждать услугу → остальные
         base.open_ambulatory(driver)
         base.fill_patient_search(driver, r307)
         ensure_social_status_oms3(driver, r307)
@@ -446,9 +513,9 @@ def process_row(driver: WebDriver, row: Talon3, *, index: int, dry_run: bool) ->
                 pass
             return RowResult(index, row.talon_id, row.enp, 0, "error", msg, round(time() - t0, 2))
 
-        # повтор цели + пауза под шаблон (как input_enter_ID('requestPurpose'); sleep(2))
+        # цель ещё раз + ждём авто-услугу шаблона (после врача/цели/диагноза)
         _input_enter_id(driver, "requestPurpose", row.goal or "3")
-        sleep(2.0)
+        sleep(1.0)
         dv.wait_busy_gone(driver, timeout=20)
 
         n_svc = fill_services(driver, row)
@@ -494,142 +561,8 @@ def process_row(driver: WebDriver, row: Talon3, *, index: int, dry_run: bool) ->
 
 
 def ensure_social_status_oms3(driver: WebDriver, row: base.Talon307) -> tuple[str, str]:
-    """Соцстатус/занятость как в oms_307; на ambulatory — через карту пациента.
-
-    oms_307.ensure_social_status:
-      Excel → ДР → social_occupation_by_age (18<a<60 → 11/1, иначе 22/3)
-      → #socialStatus / #occupation на форме талона, если есть.
-
-    На /claim/ambulatory этих полей нет («Нет поля #socialStatus») —
-    тогда как oms_dv_opv: main-tab → карта пациента → save-button.
-    """
-    excel_soc = (row.social_status or "").strip()
-    excel_occ = (row.occupation or "").strip()
-    if excel_soc and excel_occ:
-        logger.info("Соцстатус/занятость из Excel: {} / {}", excel_soc, excel_occ)
-
-    # расчёт + попытка на форме талона (как add_307)
-    soc, occ = base.ensure_social_status(driver, row)
-
-    on_claim = bool(driver.find_elements(By.ID, "socialStatus")) and bool(
-        driver.find_elements(By.ID, "occupation")
-    )
-    if on_claim:
-        for sid, val in (("socialStatus", soc), ("occupation", occ)):
-            el = driver.find_element(By.ID, sid)
-            wrap = dv._closest_react_select(el)
-            shown = (wrap.text if wrap is not None else "") or ""
-            if str(val) not in shown:
-                dv.try_input_enter_id(driver, sid, val)
-        logger.info("Соцстатус на форме талона: {} / {}", soc, occ)
-        return soc, occ
-
-    # поля только в карте пациента (как ДВ4)
-    logger.info("На форме талона нет #socialStatus — открываем карту пациента")
-    dv.dismiss_overlays(driver)
-    if driver.find_elements(By.ID, "main-tab"):
-        dv.click_id(driver, "main-tab")
-        dv.wait_busy_gone(driver)
-        sleep(0.4)
-
-    btn = None
-    for xp in (
-        "//button[contains(.,'Редактировать')]",
-        dv.PATIENT_CARD_BTN_XPATH,
-        "//table//tbody/tr[5]/td//button",
-        "//table//tbody/tr[6]/td//button",
-        "//table//tbody/tr[.//button][last()]//button",
-        "//button[contains(.,'пациент') or contains(.,'Пациент')]",
-    ):
-        els = [e for e in driver.find_elements(By.XPATH, xp) if e.is_displayed()]
-        if els:
-            btn = els[0]
-            break
-    if btn is None:
-        logger.warning("Кнопка карты пациента не найдена — оставляем {} / {}", soc, occ)
-        return soc, occ
-
-    try:
-        btn.click()
-    except Exception:
-        driver.execute_script("arguments[0].click();", btn)
-    dv.wait_busy_gone(driver, timeout=30)
-    sleep(0.6)
-
-    try:
-        WebDriverWait(driver, 15).until(EC.presence_of_element_located((By.ID, "socialStatus")))
-    except Exception:
-        logger.warning("Карта пациента не открылась (#socialStatus) — {} / {}", soc, occ)
-        return soc, occ
-
-    # ДР в карте — только если Excel не задал оба поля
-    if (not excel_soc or not excel_occ) and driver.find_elements(By.ID, "birth-date"):
-        birth_raw = driver.find_element(By.ID, "birth-date").get_attribute("value") or ""
-        year = dv._birth_year(birth_raw)
-        if year is not None:
-            age = datetime.now().year - year
-            soc, occ = dv.social_occupation_by_age(age)
-            logger.info(
-                "Карта ДР={} → возраст≈{} → socialStatus={}, occupation={}",
-                birth_raw,
-                age,
-                soc,
-                occ,
-            )
-
-    def _fill_select(element_id: str, value: str) -> None:
-        el = driver.find_element(By.ID, element_id)
-        dv.fill_react_select_input(driver, el, value)
-        sleep(0.25)
-        dv.wait_busy_gone(driver)
-        wrap = dv._closest_react_select(el)
-        shown = (wrap.text if wrap is not None else "") or ""
-        if str(value) not in shown:
-            el.send_keys(Keys.CONTROL, "a")
-            el.send_keys(Keys.BACKSPACE)
-            el.send_keys(str(value), Keys.ENTER)
-            sleep(0.5)
-            wrap = dv._closest_react_select(el)
-            shown = (wrap.text if wrap is not None else "") or ""
-        if str(value) not in shown:
-            raise RuntimeError(f"{element_id}: не выбрано «{value}», сейчас «{shown[:80]}»")
-        logger.info("{} → {}", element_id, shown.split("\n")[0][:80])
-
-    _fill_select("socialStatus", soc)
-    _fill_select("occupation", occ)
-
-    saves = [e for e in driver.find_elements(By.ID, "save-button") if e.is_displayed()]
-    if not saves:
-        raise RuntimeError("save-button карты пациента не найден")
-    try:
-        saves[0].click()
-    except Exception:
-        driver.execute_script("arguments[0].click();", saves[0])
-    dv.wait_busy_gone(driver, timeout=60)
-    sleep(0.5)
-    dlg = dv.warning_dialog_text(driver)
-    if dlg or dv.find_visible_dialogs(driver):
-        ok, info = dv.handle_post_save_prompts(driver, timeout=20)
-        if not ok:
-            raise RuntimeError(f"Карта пациента не сохранена: {info}")
-        if info:
-            logger.info("После save карты: {}", info[:200])
-    else:
-        msg = dv.snackbar_text(driver) if hasattr(dv, "snackbar_text") else ""
-        if msg:
-            logger.info("После save карты: {}", msg[:200])
-        low = (msg or "").lower()
-        if any(x in low for x in ("ошибка", "обязательн", "не указан")):
-            raise RuntimeError(f"Карта пациента не сохранена: {msg}")
-
-    if driver.find_elements(By.ID, "main-tab"):
-        dv.click_id(driver, "main-tab")
-        dv.wait_busy_gone(driver)
-        sleep(0.3)
-
-    row.social_status, row.occupation = soc, occ
-    logger.info("Соцстатус через карту пациента: {} / {}", soc, occ)
-    return soc, occ
+    """Соцстатус/занятость — один раз через oms_307 (раньше ошибочно вызывали + дублировали)."""
+    return base.ensure_social_status(driver, row)
 
 
 def write_results(path: Path, results: list[RowResult]) -> None:
@@ -644,18 +577,109 @@ def write_results(path: Path, results: list[RowResult]) -> None:
             w.writerow(asdict(r))
 
 
+def load_done_talon_ids(results_dir: Path | None = None) -> set[str]:
+    """Талоны со status=ok/dry_run из всех oms_3_result_*.csv (для --skip-done)."""
+    root = results_dir or RESULTS_DIR
+    done: set[str] = set()
+    if not root.is_dir():
+        return done
+    for path in root.glob("oms_3_result_*.csv"):
+        try:
+            text = path.read_text(encoding="utf-8-sig", errors="replace")
+        except OSError:
+            continue
+        try:
+            for row in csv.DictReader(text.splitlines()):
+                status = (row.get("status") or "").strip().lower()
+                if status not in {"ok", "dry_run"}:
+                    continue
+                tid = (row.get("talon_id") or "").strip()
+                if tid:
+                    done.add(tid)
+        except csv.Error:
+            continue
+    return done
+
+
+def load_org_credentials(org: str) -> Path:
+    """Загрузить OMS_LOGIN/PASSWORD для МО.
+
+    Приоритет:
+      credentials.{org}.env  — override (главнее BrowserAuto/.env)
+      credentials.env        — fallback для gp3
+      BrowserAuto/.env       — если файлов робота нет
+    """
+    from dotenv import load_dotenv
+
+    from browser_auto.config import ENV_FILE, _apply_env
+
+    key = (org or "gp3").strip().lower()
+    if key not in ORG_CHOICES:
+        raise ValueError(f"Неизвестная МО --org={org!r}, допустимо: {', '.join(ORG_CHOICES)}")
+
+    specific = WORK_DIR / f"credentials.{key}.env"
+    generic = WORK_DIR / "credentials.env"
+
+    if specific.is_file():
+        # Сначала общий каркас, затем МО поверх (в т.ч. поверх корневого .env)
+        if generic.is_file():
+            load_dotenv(generic, override=False)
+        if ENV_FILE.is_file():
+            load_dotenv(ENV_FILE, override=False)
+        load_dotenv(specific, override=True)
+        _apply_env()
+        used = specific
+    elif generic.is_file():
+        load_credentials(generic)
+        used = generic
+    else:
+        load_credentials()
+        used = ENV_FILE if ENV_FILE.is_file() else WORK_DIR / f"credentials.{key}.env.example"
+
+    login = (os.environ.get("OMS_LOGIN") or "").strip()
+    password = (os.environ.get("OMS_PASSWORD") or "").strip()
+    if not login or not password:
+        raise RuntimeError(
+            f"Пустой OMS_LOGIN/OMS_PASSWORD для --org {key}. "
+            f"Скопируйте credentials.{key}.env.example → {specific.name} и заполните."
+        )
+    logger.info("МО={} | credentials ← {}", key, used)
+    return used
+
+
+def _open_logged_in(win_kwargs: dict) -> GeckoBrowser:
+    session = GeckoBrowser(**win_kwargs)
+    driver = session.driver
+    driver.implicitly_wait(0)
+    login_oms(driver)
+    sleep(0.5)
+    dv.wait_busy_gone(driver, timeout=30)
+    logger.info("OMS login OK")
+    return session
+
+
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Ввод талонов цели 3 (Web.ОМС ambulatory)")
     p.add_argument("--zip", type=Path, default=None, help="Архив talon_bundle_*.zip")
     p.add_argument("--talons", type=Path, default=None)
     p.add_argument("--services", type=Path, default=None)
     p.add_argument(
+        "--org",
+        choices=ORG_CHOICES,
+        default="gp3",
+        help="МО / учётка ОМС: gp3 → credentials.gp3.env, gp22 → credentials.gp22.env",
+    )
+    p.add_argument(
         "--category",
         default="",
         help="Фильтр Категория (пусто = все; BSK/БСК, ONKO/ОНКО, SD/СД)",
     )
     p.add_argument("--doctor", default="", help="Врач по умолчанию, если в Excel пусто")
-    p.add_argument("--building", default="", help="Корпус по умолчанию")
+    p.add_argument(
+        "--building",
+        default="",
+        help="Игнорируется: #subdivision не заполняем (авто из кадров)",
+    )
     p.add_argument("--limit", type=int, default=0)
     p.add_argument("--offset", type=int, default=0)
     p.add_argument("--dry-run", action="store_true")
@@ -663,12 +687,29 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--worker", default="")
     p.add_argument("--window-x", type=int, default=None)
     p.add_argument("--window-y", type=int, default=None)
+    p.add_argument(
+        "--skip-done",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Пропускать talon_id уже ok в oms_3_result_*.csv (по умолчанию да)",
+    )
+    p.add_argument(
+        "--relogin-every-min",
+        type=int,
+        default=120,
+        help="Каждые N минут новый Firefox + login (0 = без перелогина). По умолчанию 120",
+    )
     return p.parse_args()
 
 
 def main() -> int:
     args = parse_args()
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+    try:
+        load_org_credentials(args.org)
+    except Exception as exc:  # noqa: BLE001
+        logger.error("{}", exc)
+        return 1
 
     if args.zip:
         zpath = args.zip if args.zip.is_file() else WORK_DIR / "data" / args.zip.name
@@ -695,21 +736,37 @@ def main() -> int:
     if args.limit and args.limit > 0:
         rows = rows[: args.limit]
 
+    done_ids = load_done_talon_ids() if args.skip_done else set()
+    if done_ids:
+        before = len(rows)
+        rows = [r for r in rows if (r.talon_id or "").strip() not in done_ids]
+        logger.info(
+            "skip-done: уже ok={}, в куске было {}, осталось {}",
+            len(done_ids),
+            before,
+            len(rows),
+        )
+
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     worker_tag = (args.worker or "").strip() or f"o{args.offset}"
     result_path = RESULTS_DIR / f"oms_3_result_{stamp}_{worker_tag}.csv"
+    relogin_sec = max(0, int(args.relogin_every_min)) * 60
     logger.info(
-        "[{}] талонов={} cat={!r} doctor={!r} building={!r} dry_run={}",
+        "[{}] org={} талонов={} cat={!r} doctor={!r} building={!r} dry_run={} "
+        "relogin_every_min={} skip_done={}",
         worker_tag,
+        args.org,
         len(rows),
         args.category,
         args.doctor,
         args.building,
         args.dry_run,
+        args.relogin_every_min,
+        args.skip_done,
     )
     if not rows:
-        logger.error("Нет строк после фильтра")
-        return 1
+        logger.info("Нечего делать (все уже ok или пустой фильтр)")
+        return 0
 
     results: list[RowResult] = []
     t_all = time()
@@ -719,20 +776,41 @@ def main() -> int:
         win_kwargs["window_position"] = (args.window_x or 20, args.window_y or 20)
         win_kwargs["window_size"] = (1100, 850)
 
-    with GeckoBrowser(**win_kwargs) as session:
+    session: GeckoBrowser | None = None
+    session_started = 0.0
+    try:
+        session = _open_logged_in(win_kwargs)
+        session_started = time()
         driver = session.driver
-        driver.implicitly_wait(0)
-        login_oms(driver)
-        sleep(0.5)
-        dv.wait_busy_gone(driver, timeout=30)
 
         for i, row in enumerate(rows, start=1 + args.offset):
+            if relogin_sec > 0 and (time() - session_started) >= relogin_sec:
+                logger.info(
+                    "[{}] сессия ~{:.0f} мин — перелогин",
+                    worker_tag,
+                    (time() - session_started) / 60,
+                )
+                try:
+                    session.close()
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("close browser: {}", exc)
+                sleep(2.0)
+                session = _open_logged_in(win_kwargs)
+                session_started = time()
+                driver = session.driver
+
             res = process_row(driver, row, index=i, dry_run=args.dry_run)
             results.append(res)
             write_results(result_path, results)
 
         if args.keep_open > 0:
             sleep(args.keep_open)
+    finally:
+        if session is not None:
+            try:
+                session.close()
+            except Exception:  # noqa: BLE001
+                pass
 
     write_results(result_path, results)
     ok_n = sum(1 for r in results if r.status in ("ok", "dry_run"))

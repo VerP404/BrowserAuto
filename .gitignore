@@ -6,6 +6,10 @@
 .env_gp22
 credentials.env
 **/credentials.env
+credentials.*.env
+**/credentials.*.env
+!**/credentials.env.example
+!**/credentials.*.env.example
 
 # network captures (may contain session/tokens)
 *.pcapng
